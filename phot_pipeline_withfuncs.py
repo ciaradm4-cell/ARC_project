@@ -51,8 +51,8 @@ def parse_args():
  
     return parser.parse_args()
 
-def worker(action, source_id, x, y, field_name, campaign_name):
-    return action_photometry(action, source_id=source_id, x=x, y=y, field_name=field_name, campaign_name=campaign_name)
+def worker(action, source_id, x, y, field_name, campaign_name, ref_path):
+    return action_photometry(action, source_id=source_id, x=x, y=y, field_name=field_name, campaign_name=campaign_name, ref_path=ref_path, max_drift=np.inf)
 
 def main():
  args = parse_args()
@@ -65,10 +65,10 @@ def main():
  num_workers = args.num_workers
  
  # get necessary information about field and objects  (list of all actions, source names, and their xy positions)
- actions, obj_names, source_id, x, y = field_info(field_name, campaign_name)
+ actions, obj_names, source_id, x, y, ref_path = field_info(field_name, campaign_name)
  
  # splits the actions list across num_workers processes which each calls worker(action)
- worker_fn = functools.partial(worker, source_id=source_id, x=x, y=y, field_name=field_name, campaign_name=campaign_name)
+ worker_fn = functools.partial(worker, source_id=source_id, x=x, y=y, field_name=field_name, campaign_name=campaign_name, ref_path=ref_path)
 
  with multiprocessing.Pool(processes=num_workers) as pool:
      pool.map(worker_fn, actions)
@@ -84,4 +84,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
