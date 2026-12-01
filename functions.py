@@ -7,6 +7,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from glob import glob 
 import warnings
+from donuts import Donuts
 warnings.filterwarnings("ignore")
 pd.set_option('display.max_columns', None)
 pd.set_option('display.width', None)
@@ -27,6 +28,12 @@ def field_info(field_name, campaign_name):
     actions = glob(f'images/{field_name}/{campaign_name}/action*/', recursive=True)    # list of all actions - PRINT THIS AND CHECK
     df_fields_obs = pd.read_csv('fields_and_observing_times_corrected.csv')    # crossmatch file
     df_comp = pd.read_csv(f'field_info/{field_name}/{field_name}_comparison_stars.csv')    # the comparison stars file for this campaign/subdirectory
+    ref_matches = glob(f'field_info/{field_name}/{campaign_name}/*IMAGE{campaign_name}.fits')
+    
+    if not ref_matches:
+        raise FileNotFoundError(f'no WCS reference frame for {field_name} {campaign_name}')
+    
+    ref_path = ref_matches[0]
 
     # on a per field basis, picking out the field of the campaign and extracting the ra and decs aswell as names of the objects that could be observed 
     candidates = df_fields_obs[(df_fields_obs['field_name'] == field_name)]
@@ -43,18 +50,23 @@ def field_info(field_name, campaign_name):
     x, y = w.all_world2pix(ra, dec, 0)      # converting to x and y (0 sets origin)
     x-=20      #to fix offset introduced by bias 
 
-    return actions, obj_names, source_id, x, y      # outputs x and y arrays for all objects and also a list of actions for the field
+    return actions, obj_names, source_id, x, y, ref_path      # outputs x and y arrays for all objects and also a list of actions for the field
 
-
+def make_mask(objects, shape):
+    mask = np.zeros(shape, dtype=bool)  # same size as image - all are False to start
+    for obj in objects:
+        mask[obj['ymin']:obj['ymax'] + 1, obj['xmin']:obj['xmax'] + 1] = True # for each object detected by sep, mask from ymin to (ymax-1)+1 and vice versa for x (makes box and these values become True)
+    return mask
 
 # for action in actions:
-def action_photometry(action, source_id, x, y, field_name, campaign_name):     # this acts on a single action to run photometry on all sources in the field
+def action_photometry(action, source_id, x, y, field_name, campaign_name, ref_path, max_drift=1):     # this acts on a single action to run photometry on all sources in the field
 
     n_frames = 6    # sets stacking 
     action_id = int(action.split('/')[-2].split('_')[0].replace('action', ''))      # extracts action id from file name
     
     # cutting the first 30 frames from each action while camera settles 
     files = np.array(os.listdir(action))
+    files = np.sort(files)  # never sorted so before the 30 frames were random per night whoops you live and learn!
     files = files[30:]
     r = files.shape[0]%n_frames
     #files = files[:-1*r]  # this was going to give 0s if there is no remainder? I think? since it would be files[:-1*0]=files[:0]
@@ -64,31 +76,39 @@ def action_photometry(action, source_id, x, y, field_name, campaign_name):     #
 
     # reshaping the files so that we can properly bin them
     new_shape = [int(files.shape[0]/n_frames), n_frames]
- 
+
     if new_shape[0] == 0:
-        print(f'Skipping {action}: not enough frames after trimming to make a stack ({files.shape[0]} left)')
+        print(f'Skipping {action}: not enough frames after trimming ({files.shape[0]} left)')
         return None
-     
+
     files = files.reshape(new_shape)
 
-    # need to check how this works within a function...
-    obj_flux = [] 
-    obj_flux_err = []
-    obj_time = []
+    with fits.open(ref_path) as hdul: # maybe move this instead of re-opening each time?
+        width = hdul[0].data.shape[1] 
+
+    d = Donuts(refimage=ref_path, image_ext=0, normalise=False, prescan_width=20, overscan_width=width - 2068)
 
     for i in range(files.shape[0]):     # for each stack, runs this loop
 
         mjd = np.zeros(n_frames)    # mjd of stack is the median of the timestamps of the stack
+
+        dx = np.full(n_frames, np.nan) # empty values make all nans 
+        dy = np.full(n_frames, np.nan)
+
         first = 0 
+
         for j in range(n_frames):
+
             #for every 6 frames, call each image, do bias subtraction, and add them together
 
             try:
                 with fits.open(os.path.join(action, files[i, j])) as hdul: 
                     frame = hdul[0].data.astype(np.float64)
                     header = hdul[0].header
-                mjd[j] = header['MJD']
+                mjd[j] = header['MJD'] # mjd of the frame
 
+                shift_result = d.measure_shift(os.path.join(action, files[i, j])) # measure the shift of this frame from the reference frame
+                dx[j], dy[j] = shift_result.x.value, shift_result.y.value # store the x and y shifts for this frame
         
                 bias_value = np.median(frame[:, 2075:], axis=1)  
                 frame = frame[:, 20:2068] - bias_value 
@@ -105,15 +125,28 @@ def action_photometry(action, source_id, x, y, field_name, campaign_name):     #
                     first+=1
                 continue
 
-        
+        if np.isnan(dx).any() or np.isnan(dy).any() or np.abs(dx).max() > max_drift or np.abs(dy).max() > max_drift:
+            continue # if any of the frames in the whole stack have a frame shifted more than the threshold or a nan then drop the stack and continue
+
+        x_stack = x - np.mean(dx) # shift the stack by the avg shift of the stack!
+        y_stack = y - np.mean(dy) # same for y 
+            
         bkg = sep.Background(frame_stack)   # calculates the background noise on the stack
         data_sub = frame_stack - bkg    # subtracts the background from the stack
 
-        # circular aperture photometry about the obj coords including all potential objects and al comparison stars
-        flux, fluxerr, flag = sep.sum_circle(data_sub, x, y, 3, err=bkg.globalrms, gain=1.0)      # 3 pixel radius about each object
+        objects = sep.extract(data_sub, 1.5, err=bkg.globalrms) # Detect sources
+        mask = make_mask(objects, frame_stack.shape) # makes a mask using the function for this specific list of objects
 
+        bkg = sep.Background(frame_stack, mask=mask) # second bkg subtraction now with the mask applied
+        data_sub = frame_stack - bkg # this should be better estimate since not biased by sources 
+
+        # circular aperture photometry about the obj coords including all potential objects and al comparison stars
+        #flux, fluxerr, flag = sep.sum_circle(data_sub, x, y, 3, err=bkg.globalrms, gain=1.0)      # 3 pixel radius about each object
+        flux, fluxerr, flag = sep.sum_circle(data_sub, x_stack, y_stack, 3, err=bkg.globalrms, gain=1.0)
         # each row is a different minute binned stamp
-        row = pd.DataFrame({'action_id': [action_id], 'MJD': [np.median(mjd)]})
+        # also have the global bkg (avg sky brightness for image) and the global rms (avg noise level for image) for each stacked image
+        row = pd.DataFrame({'action_id': [action_id], 'MJD': [np.median(mjd)], 'bkg_global': [bkg.globalback], 'bkg_rms': [bkg.globalrms], 'dx': [np.mean(dx)], 'dy': [np.mean(dy)], 'dx_err':[np.std(dx)], 'dy_err':[np.std(dy)]})
+
         for i in range(len(source_id)):
 
             row[f'{source_id[i]}_flux'] = flux[i]
@@ -212,7 +245,7 @@ def comp_norm(obj, field_name, campaign_name):
             comp_err = np.vstack((comp_err, df[f'{source_id}_flux_err'].to_numpy()))
             comp_flag = np.vstack((comp_flag, df[f'{source_id}_flag'].to_numpy()))
 
-
+    
     percentile_cut = np.nanpercentile(rms_norm_fluxes, 84)
     flag_bool = comp_flag != 0
     flag_frac = np.count_nonzero(flag_bool, axis=1)/ comp_flag.shape[1]
@@ -238,8 +271,6 @@ def comp_norm(obj, field_name, campaign_name):
     corrected_flux_err /= med_flux
 
     return mjd, corrected_flux, corrected_flux_err, disc_mjd
-
-
 
 def plot_compnorm_lc(mjd, corrected_flux, disc_mjd, obj, field_name, campaign_name):
 
